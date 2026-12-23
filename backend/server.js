@@ -1,3 +1,4 @@
+import { responseText, secretaryResponse, sendSidecarText, withDeadline, hostedProviders, requestCloudSecretary } from "./whatsapp-response.js";
 import { registerAiBuilderRoutes } from "./ai-builder-handler.js";
 import {
   getSystemPrompt,
@@ -61,7 +62,7 @@ if (supabaseDb && !SUPABASE_SERVICE_ROLE_KEY) {
 
 const authBackup = createAuthBackup(supabaseDb);
 
-async function callChatAiFunction({ message, history = [], sessionId = null, userId = null, wantAudio = false, returnAnalysis = false }) {
+async function callChatAiFunction({ message, history = [], sessionId = null, userId = null, wantAudio = false, returnAnalysis = false, systemPrompt = SECRETARIA_SYSTEM_PROMPT }) {
   if (!SUPABASE_URL || !SUPABASE_ANON_KEY) throw new Error("chat-ai indisponível: credenciais do backend ausentes");
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), Number(process.env.CHAT_AI_TIMEOUT_MS) || 20000);
@@ -81,6 +82,7 @@ async function callChatAiFunction({ message, history = [], sessionId = null, use
         user_id: userId,
         want_audio: wantAudio,
         return_analysis: returnAnalysis,
+        system_prompt: systemPrompt,
       }),
     });
     clearTimeout(timeout);
@@ -2324,7 +2326,7 @@ async function callAI(messagesPayload, options = {}) {
   // Determina ordem de prioridade dos providers baseada em créditos do Emergent
   const basePriority = await getProviderPriority(EMERGENT_API_KEY, FCC_ENABLED);
   // Ordem desejada: Claude (FCC) primeiro, depois OpenRouter (Nemotron), depois os demais
-  const providerPriority = basePriority;
+  const providerPriority = (options.whatsapp || options.cloudOnly) ? hostedProviders(basePriority) : basePriority;
 
   // Filtra apenas providers que têm as keys/config necessárias
   const availableProviders = providerPriority.filter(p => {
@@ -2957,50 +2959,22 @@ async function autoReply(jid, userText, contactName) {
     : "";
 
   let rawReply;
+  let result = {};
   let usedFallback = false;
 
-  if (isLawyerMode) {
-    // Modo advogado: usa callAI local (Edge Function não suporta modo advogado ainda)
-    const systemContent = `${activePrompt}\nNome do contato: ${contactName || "Cliente"}.`;
-    const messagesPayload = [
-      { role: "system", content: systemContent },
-      ...history.slice(-20),
-      { role: "user", content: userText },
-    ];
-    recordAutoReply({ step: "ai_request", jid, providers: ["zen"], model: "deepseek-v4-flash-free", mode: currentMode });
-    let result;
-    try {
-      result = await callAI(messagesPayload, { temperature: 0.7, userText, whatsapp: true, isLawyerMode, activePrompt });
-    } catch (e) {
-      recordAutoReply({ step: "ai_error", jid, error: e?.message || String(e) });
-      result = { ok: false, error: e?.message || String(e) };
-    }
-    usedFallback = !result.ok;
-    rawReply = usedFallback ? buildLocalLegalReply(jid, userText, contactName) : result.reply;
-  } else {
-    // Modo secretária: usa Supabase Edge Function chat-ai (funciona 24/7, sem depender de PC local)
-    recordAutoReply({ step: "ai_request", jid, providers: ["chat-ai"], model: "edge-function", mode: "secretary" });
-    try {
-      const edgeResult = await callChatAiFunction({
-        message: userText,
-        history: history.slice(-20).map(h => ({ role: h.role, content: h.content })),
-        sessionId: `whatsapp:${jid}`,
-        userId: jid,
-        wantAudio: false,
-        returnAnalysis: false
-      });
-      // Edge Function retorna 'response' em vez de 'reply'
-      rawReply = edgeResult.response || edgeResult.reply || buildLocalLegalReply(jid, userText, contactName);
-      usedFallback = !edgeResult.response && !edgeResult.reply;
-      if (!usedFallback) {
-        recordAutoReply({ step: "ai_success", jid, provider: edgeResult.provider || "edge-function", reply: rawReply.slice(0, 200) });
-      }
-    } catch (e) {
-      recordAutoReply({ step: "ai_error", jid, error: e?.message || String(e) });
-      usedFallback = true;
-      rawReply = buildLocalLegalReply(jid, userText, contactName);
-    }
-  }
+  // Secretária e atendimento jurídico usam o mesmo serviço do Chat Multimodelo.
+  const systemContent = `${activePrompt}${antiRepetitionContext}\nNome do contato: ${contactName || "Cliente"}.`;
+  const messagesPayload = [...history.slice(-20), { role: "user", content: userText }];
+  recordAutoReply({ step: "ai_request", jid, providers: ["multi-model-chat", "chat-ai"], model: "big-pickle", mode: isLawyerMode ? "lawyer" : "secretary" });
+  result = await secretaryResponse(
+    () => requestCloudSecretary({ baseUrl: SUPABASE_URL, apiKey: SUPABASE_ANON_KEY, system: systemContent, messages: messagesPayload }),
+    () => callChatAiFunction({ message: userText, history: history.slice(-20), sessionId: `whatsapp:${jid}`, userId: jid, wantAudio: false, returnAnalysis: false, systemPrompt: systemContent })
+      .then(data => { if (!responseText(data)) throw new Error("chat-ai sem resposta válida"); return data; })
+      .catch(() => callAI([{ role: "system", content: systemContent }, ...messagesPayload], { whatsapp: true, userText, isLawyerMode, activePrompt })),
+    () => buildLocalLegalReply(jid, userText, contactName),
+  );
+  rawReply = result.reply;
+  usedFallback = Boolean(result.fallback);
 
   let reply = cleanRepeatedText(removeTemporalLeaks(rawReply, userText));
 
@@ -3092,7 +3066,7 @@ async function generateJudgeReport(jid, conversationHistory, clientName, legalAr
     const result = await callAI([
       { role: "system", content: JUDGE_REPORT_PROMPT + areaContext },
       { role: "user", content: `Histórico da conversa:\n\n${historyText}\n\nGere a análise judicial completa no formato JSON especificado.` },
-    ], { temperature: 0.4, whatsapp: false });
+    ], { temperature: 0.4, whatsapp: false, cloudOnly: true });
     if (!result.ok) throw new Error(result.error || "Falha ao gerar relatório");
     const jsonMatch = result.reply.match(/\{[\s\S]*\}/);
     const reportData = jsonMatch ? JSON.parse(jsonMatch[0]) : { relatorio: result.reply.slice(0, 2000) };
@@ -4684,19 +4658,27 @@ app.post("/api/whatsapp/webhook/baileys", async (req, res) => {
     if (token !== (process.env.BAILEYS_INTERNAL_TOKEN || "legalflow-baileys-2026")) {
       return res.status(401).json({ ok: false, error: "unauthorized" });
     }
-    if (!phone || !jid || !text) {
+    if (typeof phone !== "string" || !phone || typeof jid !== "string" || !jid || (!String(text || "").trim() && !audio_base64 && !image_base64)) {
       return res.status(400).json({ ok: false, error: "missing fields" });
     }
-    if (message_id && seenWebhookIds.has(message_id)) {
+    if (jid.endsWith("@g.us") || jid.endsWith("@broadcast")) return res.json({ ok: true, ignored: true });
+    if (message_id && seenWebhookIds.has(message_id)) return res.json({ ok: true, duplicate: true });
+    if (message_id && inFlightWebhookIds.has(message_id)) {
+      await inFlightWebhookIds.get(message_id);
       return res.json({ ok: true, duplicate: true });
     }
-    if (message_id) {
-      seenWebhookIds.add(message_id);
-      if (seenWebhookIds.size > 2000) seenWebhookIds.delete(seenWebhookIds.values().next().value);
+    const processing = processBaileysWebhook(req.body);
+    if (message_id) inFlightWebhookIds.set(message_id, processing);
+    try {
+      const outcome = await processing;
+      if (message_id) {
+        seenWebhookIds.add(message_id);
+        if (seenWebhookIds.size > 2000) seenWebhookIds.delete(seenWebhookIds.values().next().value);
+      }
+      return res.json({ ok: true, ...outcome });
+    } finally {
+      if (message_id) inFlightWebhookIds.delete(message_id);
     }
-    // Responde já ao Railway; a IA roda em segundo plano para não estourar o timeout.
-    res.json({ ok: true, accepted: true });
-    processBaileysWebhook(req.body).catch((e) => console.error("[webhook/baileys] processing error:", e));
   } catch (e) {
     console.error("[webhook/baileys] error:", e);
     if (!res.headersSent) res.status(500).json({ ok: false, error: e?.message || String(e) });
@@ -4704,9 +4686,16 @@ app.post("/api/whatsapp/webhook/baileys", async (req, res) => {
 });
 
 const seenWebhookIds = new Set();
+const inFlightWebhookIds = new Map();
 
-async function processBaileysWebhook({ phone, jid, is_lid, name, text, message_id, timestamp }) {
+async function processBaileysWebhook({ phone, jid, is_lid, name, text, message_id, timestamp, audio_base64, audio_mime, image_base64, image_caption }) {
   {
+    text = String(text || "").trim();
+    if (!text && audio_base64) {
+      try { text = await withDeadline(() => transcribeAudioBuffer(Buffer.from(audio_base64, "base64"), audio_mime || "audio/ogg"), 35000, "transcription"); } catch (e) { console.warn("[webhook/baileys] transcription failed:", e?.message); }
+      if (!text) text = "[Áudio recebido sem transcrição. Peça ao cliente que repita ou escreva a mensagem.]";
+    }
+    if (!text && image_base64) text = image_caption || "[Imagem recebida. Peça ao cliente que descreva o documento; não invente o conteúdo da imagem.]";
     console.log("[webhook/baileys] mensagem recebida", { phone, jid, is_lid, text: text.slice(0, 100) });
 
     // Normaliza JID para usar como chave nas stores
@@ -4725,46 +4714,27 @@ async function processBaileysWebhook({ phone, jid, is_lid, name, text, message_i
     });
 
     // Se bot não está habilitado, só registra
-    if (!whatsappConfig.bot_enabled) return;
+    if (!whatsappConfig.bot_enabled) return { ignored: true, reason: "bot_disabled" };
 
-    // Processa auto-resposta (reutiliza lógica existente)
-    const history = aiHistory.get(normJid) || [];
-    history.push({ role: "user", content: text, timestamp: new Date().toISOString() });
-    if (history.length > 30) history.splice(0, history.length - 30);
-    aiHistory.set(normJid, history);
-
-    // Monta mensagens para IA
-    const systemPrompt = SECRETARIA_SYSTEM_PROMPT; // usa prompt completo da secretária
-    const messages = [
-      { role: "system", content: systemPrompt },
-      ...history.slice(-20).map((h) => ({ role: h.role, content: h.content })),
-    ];
-
-    // Chama Supabase Edge Function chat-ai (funciona 24/7, sem depender de PC local)
-    let result = {};
-    try {
-      result = await callChatAiFunction({
-        message: text,
-        history: history.slice(-20).map(h => ({ role: h.role, content: h.content })),
-        sessionId: `whatsapp:${normJid}`,
-        userId: normJid,
-        wantAudio: false,
-        returnAnalysis: false
-      });
-    } catch (e) {
-      console.warn("[webhook/baileys] chat-ai falhou, usando provedores do backend:", e?.message);
-      const fallback = await callAI(messages, { whatsapp: true, userText: text }).catch(() => null);
-      if (fallback?.ok) result = fallback;
-    }
-
-    let reply = result.response || result.reply || buildLocalLegalReply(normJid, text, name || phone);
+    const history = [...await loadPersistedAiHistory(normJid)];
+    const systemPrompt = SECRETARIA_SYSTEM_PROMPT;
+    const messages = [{ role: "system", content: systemPrompt }, ...history.slice(-20), { role: "user", content: text }];
+    const result = await secretaryResponse(
+      () => requestCloudSecretary({ baseUrl: SUPABASE_URL, apiKey: SUPABASE_ANON_KEY, system: systemPrompt, messages: messages.filter(m => m.role !== "system") }),
+      () => callChatAiFunction({ message: text, history: history.slice(-20), sessionId: `whatsapp:${normJid}`, userId: normJid, wantAudio: false, returnAnalysis: false, systemPrompt })
+        .then(data => { if (!responseText(data)) throw new Error("chat-ai sem resposta válida"); return data; })
+        .catch(() => callAI(messages, { whatsapp: true, userText: text })),
+      () => buildLocalLegalReply(normJid, text, name || phone),
+    );
+    let reply = responseText(result);
 
     // Anti-duplicação
     if (isNearDuplicateReply(reply, history)) {
-      const retry = await callAI([
+      const retry = await withDeadline(() => callAI([
         { role: "system", content: `${systemPrompt}\nCORREÇÃO OBRIGATÓRIA: a resposta candidata repetiu uma mensagem anterior. Gere uma resposta nova, curta, útil, sem saudação inicial e sem repetir perguntas já feitas.` },
         ...history.slice(-20).map((h) => ({ role: h.role, content: h.content })),
-      ], { temperature: 0.9, userText: text });
+        { role: "user", content: text },
+      ], { temperature: 0.9, userText: text }), 20000, "repeat correction").catch(() => ({ ok: false }));
       if (retry.ok) reply = retry.reply;
       // Se a nova resposta ainda repete uma anterior, usa resposta alternativa
       if (isNearDuplicateReply(reply, history)) {
@@ -4772,31 +4742,12 @@ async function processBaileysWebhook({ phone, jid, is_lid, name, text, message_i
       }
     }
 
-    // Envia resposta via Baileys sidecar
-    const externalUrl = process.env.BAILEYS_URL;
-    const internalToken = process.env.BAILEYS_INTERNAL_TOKEN || "legalflow-baileys-2026";
-    let sent = false;
-    if (externalUrl) {
-      try {
-        const resp = await fetch(`${externalUrl.replace(/\/$/, '')}/send-text`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-internal-token": internalToken,
-            "User-Agent": "Mozilla/5.0 (compatible; KêniaBot/1.0)"
-          },
-          body: JSON.stringify({ phone, jid, text: reply }),
-        });
-        if (resp.ok) sent = true;
-        else console.warn("[webhook/baileys] send-text failed:", resp.status, await resp.text());
-      } catch (e) {
-        console.warn("[webhook/baileys] send-text error:", e?.message);
-      }
-    }
-
-    // Salva resposta no histórico (mesmo se o envio falhar, para não repetir na próxima)
-    history.push({ role: "assistant", content: reply, timestamp: new Date().toISOString() });
-    aiHistory.set(normJid, history);
+    // Only record the assistant turn after the sidecar confirms delivery.
+    await sendSidecarText({ baseUrl: process.env.BAILEYS_URL, token: process.env.BAILEYS_INTERNAL_TOKEN || "legalflow-baileys-2026", phone, jid, text: reply });
+    const sent = true;
+    history.push({ role: "user", content: text }, { role: "assistant", content: reply });
+    aiHistory.set(normJid, trimAiHistory(history));
+    await persistAiTurn(normJid, text, reply);
     if (sent) {
       appendMessage(normJid, {
         id: `msg-${Date.now()}`,
@@ -4808,6 +4759,7 @@ async function processBaileysWebhook({ phone, jid, is_lid, name, text, message_i
     }
 
     console.log("[webhook/baileys] resposta", { sent, provider: result.provider || "local" });
+    return { sent };
   }
 }
 

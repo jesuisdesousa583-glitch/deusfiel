@@ -9,7 +9,7 @@ import { ScrollArea } from "@/kenia/components/ui/scroll-area";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/kenia/components/ui/tabs";
 import {
   Send, Loader2, GraduationCap, Scale, MessageSquare,
-  Trophy, Target, BookOpen, RefreshCw, ChevronDown, ChevronUp, Star,
+  Trophy, Target, BookOpen, RefreshCw, ChevronLeft, ChevronDown, ChevronUp, Star,
   Sparkles, Lightbulb, CheckCircle2, ArrowRight, Phone, Users,
   Copy, Printer, FileDown, Zap, Edit3, Wand2, Brain, Gavel,
   StickyNote, Plus, Trash2, Palette, Minimize2, Maximize2
@@ -17,6 +17,28 @@ import {
 import { toast } from "sonner";
 import { CHAT_DEFAULT_PROMPT, loadChatConfig, saveChatConfig } from "@/kenia/storage/chatSecretary";
 import { jsPDF } from "jspdf";
+import { requestJudgeAction } from "../lib/judge-actions";
+import { buildTrainingRequest, normalizeCorrection, correctionResponseText } from "../lib/legal-training-request.mjs";
+import { requestTrainingCorrection } from "../lib/legal-training-correction.mjs";
+import { requestTrainingEvaluation } from "../lib/legal-training-evaluation.mjs";
+import { requestPromptImprovement } from "../lib/legal-training-prompt.mjs";
+
+const invokeTrainingAI = async (name, options) => {
+  const body = buildTrainingRequest(options.body);
+  if (["evaluate_and_correct", "evaluate", "secretary_evaluate", "improve_prompt"].includes(body.action)) {
+    const { data: authData } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+    const request = body.action === "evaluate_and_correct" ? requestTrainingCorrection : body.action === "improve_prompt" ? requestPromptImprovement : requestTrainingEvaluation;
+    const data = await request({
+      body,
+      primary: () => supabase.functions.invoke(name, { ...options, body }),
+      baseUrl: import.meta.env.VITE_SUPABASE_URL,
+      apiKey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
+      accessToken: authData.session?.access_token,
+    });
+    return { data, error: null };
+  }
+  return supabase.functions.invoke(name, { ...options, body });
+};
 
 const STORAGE_KEY = "legal-training:state";
 
@@ -129,7 +151,7 @@ function ScoreGauge({ score, label }) {
 }
 
 function CriteriaList({ criteria }) {
-  if (!criteria?.length) return null;
+  if (!Array.isArray(criteria) || criteria.length === 0) return null;
   return (
     <div className="space-y-1.5">
       {criteria.map((c, i) => (
@@ -261,7 +283,7 @@ function SuggestionsPanel({ suggestions, priority, quickWins }) {
         <div className="p-2 rounded bg-green-50 border border-green-200">
           <div className="text-[10px] font-medium text-green-700 mb-1">Melhorias rápidas:</div>
           {quickWins.map((w, i) => (
-            <div key={i} className="text-[10px] text-green-600">• {w}</div>
+            <div key={i} className="text-[10px] text-green-600">• {toText(w)}</div>
           ))}
         </div>
       )}
@@ -269,14 +291,103 @@ function SuggestionsPanel({ suggestions, priority, quickWins }) {
   );
 }
 
+// ── Proteção contra respostas da IA em formato inesperado ──────────────────
+// A IA às vezes devolve objeto/lista onde a tela espera texto. Renderizar isso
+// direto derruba a página ("Erro no Treinamento"), então tudo passa por aqui.
+function toText(v) {
+  if (v == null) return "";
+  if (typeof v === "string") return v;
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  if (Array.isArray(v)) return v.map(toText).filter(Boolean).join("; ");
+  if (typeof v === "object") {
+    return Object.entries(v)
+      .map(([k, val]) => { const t = toText(val); return t ? `${k}: ${t}` : ""; })
+      .filter(Boolean)
+      .join(" | ");
+  }
+  return String(v);
+}
+function toTextList(v) {
+  if (v == null || v === "") return [];
+  return (Array.isArray(v) ? v : [v]).map(toText).filter(Boolean);
+}
+function toScore(v) {
+  if (v == null || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.round(n) : null;
+}
+function sanitizeEvaluation(ev) {
+  if (!ev || typeof ev !== "object" || Array.isArray(ev)) return null;
+  const rawCriteria = Array.isArray(ev.criteria)
+    ? ev.criteria
+    : ev.criteria && typeof ev.criteria === "object"
+      ? Object.entries(ev.criteria).map(([name, val]) => (val && typeof val === "object" ? { name, ...val } : { name, feedback: val }))
+      : [];
+  return {
+    ...ev,
+    feedback: toText(ev.feedback),
+    criteria: rawCriteria.filter((c) => c && typeof c === "object").map((c) => ({
+      ...c,
+      name: toText(c.name),
+      feedback: toText(c.feedback),
+      score: toScore(c.score),
+      max: toScore(c.max),
+      met: Boolean(c.met),
+    })),
+    strengths: toTextList(ev.strengths),
+    weaknesses: toTextList(ev.weaknesses),
+    tips: toTextList(ev.tips),
+  };
+}
+function sanitizeSession(session) {
+  if (!session || typeof session !== "object") return null;
+  const cd = session.case_data && typeof session.case_data === "object" && !Array.isArray(session.case_data)
+    ? { ...session.case_data }
+    : { description: toText(session.case_data) };
+  ["title", "description", "parties", "question", "real_reference", "source", "client_context"].forEach((k) => {
+    if (cd[k] != null) cd[k] = toText(cd[k]);
+  });
+  ["key_issues", "applicable_laws", "hints"].forEach((k) => {
+    if (cd[k] != null) cd[k] = toTextList(cd[k]);
+  });
+  if (cd.strategy != null && (typeof cd.strategy !== "object" || Array.isArray(cd.strategy))) {
+    cd.strategy = { name: toText(cd.strategy) };
+  }
+  return {
+    ...session,
+    case_data: cd,
+    messages: (Array.isArray(session.messages) ? session.messages : [])
+      .filter((m) => m && typeof m === "object")
+      .map((m) => ({ ...m, role: m.role === "user" ? "user" : "assistant", content: toText(m.content) })),
+    score: toScore(session.score),
+    evaluation: sanitizeEvaluation(session.evaluation),
+    lawyer_feedback: session.lawyer_feedback == null ? session.lawyer_feedback : toText(session.lawyer_feedback),
+  };
+}
+function sanitizeStats(stats) {
+  const base = stats && typeof stats === "object" ? stats : {};
+  const out = { ...base };
+  ["lawyer", "judge", "secretary"].forEach((k) => {
+    const v = base[k] && typeof base[k] === "object" ? base[k] : {};
+    out[k] = { total: Number(v.total) || 0, passed: Number(v.passed) || 0 };
+  });
+  return out;
+}
+
 function LegalTraining() {
   const saved = loadState();
   const [mode, setMode] = useState("lawyer");
   const [area, setArea] = useState("civel");
   const [difficulty, setDifficulty] = useState("medio");
-  const [sessions, setSessions] = useState(saved.sessions || []);
-  const [stats, setStats] = useState(saved.stats || { lawyer: { total: 0, passed: 0 }, judge: { total: 0, passed: 0 } });
-  const [currentSession, setCurrentSession] = useState(null);
+  const [sessions, setSessions] = useState(() => (saved.sessions || []).map(sanitizeSession).filter(Boolean));
+  const [stats, setStatsRaw] = useState(() => sanitizeStats(saved.stats));
+  const setStats = useCallback((v) => setStatsRaw((prev) => sanitizeStats(typeof v === "function" ? v(prev) : v)), []);
+  const [currentSession, setCurrentSessionRaw] = useState(null);
+  // Toda sessão passa pela limpeza antes de ir para a tela.
+  const setCurrentSession = useCallback(
+    (v) => setCurrentSessionRaw((prev) => sanitizeSession(typeof v === "function" ? v(prev) : v)),
+    [],
+  );
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [showConfig, setShowConfig] = useState(true);
@@ -757,7 +868,7 @@ function LegalTraining() {
         toast.success(`Cenário de treinamento gerado: ${secStrategy.name}`);
         setSending(false);
         try {
-          const { data: secResp } = await supabase.functions.invoke("training-ai", {
+          const { data: secResp } = await invokeTrainingAI("training-ai", {
             body: {
               action: "simulate_whatsapp",
               mode: "secretary",
@@ -806,7 +917,7 @@ function LegalTraining() {
           toast.success(`Caso real carregado: ${selected.real_reference || selected.title}`);
           setSending(false);
           try {
-            const { data: refResp } = await supabase.functions.invoke("training-ai", {
+            const { data: refResp } = await invokeTrainingAI("training-ai", {
               body: { action: "generate_lawyer_response", mode, area: selected.area, case_data: session.case_data },
             });
             if (refResp?.response) {
@@ -839,7 +950,7 @@ function LegalTraining() {
       };
 
       // Gerar argumentação do advogado production como referência
-      const lawyerArgResult = await supabase.functions.invoke("training-ai", {
+      const lawyerArgResult = await invokeTrainingAI("training-ai", {
         body: {
           action: "generate_lawyer_response",
           mode,
@@ -911,7 +1022,7 @@ function LegalTraining() {
 
     try {
       if (currentSession.mode === "secretary") {
-        const { data, error } = await supabase.functions.invoke("training-ai", {
+        const { data, error } = await invokeTrainingAI("training-ai", {
           body: {
             action: "secretary_evaluate",
             scenario: currentSession.case_data?.description || "",
@@ -944,7 +1055,7 @@ function LegalTraining() {
         return;
       }
 
-      const { data, error } = await supabase.functions.invoke("training-ai", {
+      const { data, error } = await invokeTrainingAI("training-ai", {
         body: {
           action: "evaluate",
           mode,
@@ -966,7 +1077,7 @@ function LegalTraining() {
       };
       setCurrentSession(finalSession);
 
-      const newStats = { ...stats };
+      const newStats = sanitizeStats(stats);
       newStats[mode].total++;
       if (data.score >= 60) newStats[mode].passed++;
       setStats(newStats);
@@ -998,7 +1109,7 @@ function LegalTraining() {
 
     try {
       if (session.mode === "secretary") {
-        const { data, error } = await supabase.functions.invoke("training-ai", {
+        const { data, error } = await invokeTrainingAI("training-ai", {
           body: {
             action: "secretary_evaluate",
             scenario: session.case_data?.description || "",
@@ -1028,7 +1139,7 @@ function LegalTraining() {
         saveSessionToDb(finalSession);
         toast.success(`Auto-avaliação: ${data.score}/100`);
       } else {
-        const { data, error } = await supabase.functions.invoke("training-ai", {
+        const { data, error } = await invokeTrainingAI("training-ai", {
           body: {
             action: "evaluate",
             mode: session.mode,
@@ -1050,7 +1161,7 @@ function LegalTraining() {
         };
         setCurrentSession(finalSession);
 
-        const newStats = { ...stats };
+        const newStats = sanitizeStats(stats);
         newStats[session.mode].total++;
         if (data.score >= 60) newStats[session.mode].passed++;
         setStats(newStats);
@@ -1071,15 +1182,17 @@ function LegalTraining() {
   };
 
   const autoCorrect = async () => {
-    if (!currentSession || currentSession.score == null || correcting) return;
+    if (!currentSession || correcting || sending) return;
+    let lastUserMsg;
+    try { lastUserMsg = correctionResponseText(currentSession); }
+    catch (e) { toast.error(e.message); return; }
     setCorrecting(true);
     setImprovementData(null);
     try {
-      const lastUserMsg = [...currentSession.messages].reverse().find((m) => m.role === "user")?.content || "";
-      const { data, error } = await supabase.functions.invoke("training-ai", {
+      const { data, error } = await invokeTrainingAI("training-ai", {
         body: {
           action: "evaluate_and_correct",
-          mode,
+          mode: currentSession.mode || mode,
           area: currentSession.area || area,
           case_data: currentSession.case_data,
           user_response: lastUserMsg,
@@ -1091,7 +1204,7 @@ function LegalTraining() {
       if (error) throw error;
       if (data?.error) throw new Error(data.error);
 
-      setCorrectedData(data);
+      setCorrectedData(normalizeCorrection(data));
       setShowComparison(true);
       toast.success("Resposta corrigida com sucesso!");
     } catch (e) {
@@ -1107,7 +1220,7 @@ function LegalTraining() {
     setCorrectedData(null);
     try {
       const lastUserMsg = [...currentSession.messages].reverse().find((m) => m.role === "user")?.content || "";
-      const { data, error } = await supabase.functions.invoke("training-ai", {
+      const { data, error } = await invokeTrainingAI("training-ai", {
         body: {
           action: "improve_argument",
           mode,
@@ -1147,7 +1260,7 @@ function LegalTraining() {
         ? (currentPrompt || "Você é uma secretária jurídica experiente do escritório da Dra. Kênia Garcia. Responda de forma humanizada, empática e profissional.")
         : (currentPrompt || `Você é um profissional jurídico ${mode === "lawyer" ? "advogado" : "juiz"} experiente. Responda de forma clara, fundamentada e persuasiva, aplicando estratégias de atendimento ao cliente.`);
 
-      const { data, error } = await supabase.functions.invoke("training-ai", {
+      const { data, error } = await invokeTrainingAI("training-ai", {
         body: {
           action: "improve_prompt",
           mode: currentSession.mode || mode,
@@ -1175,138 +1288,42 @@ function LegalTraining() {
     }
   };
 
-  // Judge action: Auto-correct the last assistant response
-  const autoCorrectJudgeSentence = async () => {
-    if (!currentSession || currentSession.mode !== "judge" || improvingJudgeSentence) return;
-    const lastAssistantMsg = [...currentSession.messages].reverse().find((m) => m.role === "assistant");
-    if (!lastAssistantMsg) return;
-    const lastUserMsg = [...currentSession.messages].reverse().find((m) => m.role === "user");
-    const caseContext = lastUserMsg?.content || "";
-
-    setImprovingJudgeSentence(true);
+  const judgeActionInFlight = useRef(false);
+  const [activeJudgeAction, setActiveJudgeAction] = useState(null);
+  const runJudgeAction = async (action, index) => {
+    if (!currentSession || currentSession.mode !== "judge" || sending || judgeActionInFlight.current) return;
+    judgeActionInFlight.current = true;
+    setActiveJudgeAction({ action, index });
+    const prompt = action === "improve_prompt";
+    if (prompt) { setImprovingJudgePrompt(true); setShowImprovedJudgePrompt(false); }
+    else { setImprovingJudgeSentence(true); setShowImprovedJudgeSentence(false); }
+    const session = currentSession;
     try {
-      const { data, error } = await supabase.functions.invoke("training-ai", {
-        body: {
-          action: "auto_correct",
-          mode: "judge",
-          area: currentSession.area || area,
-          case_text: caseContext,
-          response: lastAssistantMsg.content,
-        },
+      const { data } = await supabase.auth.getSession();
+      const result = await requestJudgeAction({
+        baseUrl: import.meta.env.VITE_SUPABASE_URL,
+        apiKey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
+        authorization: `Bearer ${data.session?.access_token || import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY}`,
+        model: session.model || "big-pickle", area: session.area || area,
+        action, messages: session.messages, index,
       });
-
-      if (error) throw new Error(error.message);
-      if (data?.corrected_response) {
-        // Replace the last assistant message with corrected version
+      if (prompt) { setImprovedJudgePromptData(result); setShowImprovedJudgePrompt(true); }
+      else if (action === "auto_correct") {
         setCurrentSession((prev) => {
-          if (!prev) return prev;
-          const copy = [...prev];
-          const lastIdx = copy.findLastIndex((m) => m.role === "assistant");
-          if (lastIdx >= 0) {
-            copy[lastIdx] = { ...copy[lastIdx], content: data.corrected_response };
-          }
-          return copy;
+          if (!prev || prev.id !== session.id) return prev;
+          return { ...prev, messages: prev.messages.map((m, i) => i === index ? { ...m, content: result.corrected_response } : m) };
         });
-        toast.success("Sentença corrigida automaticamente!");
-      } else {
-        toast.error("Não foi possível corrigir automaticamente");
-      }
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      toast.error(`Erro ao corrigir: ${msg}`);
-    } finally {
-      setImprovingJudgeSentence(false);
+      } else { setImprovedJudgeSentence(result.corrected_response); setShowImprovedJudgeSentence(true); }
+      toast.success(prompt ? "Prompt melhorado gerado!" : "Sentença melhorada gerada!");
+    } catch (e) { toast.error(e instanceof Error ? e.message : String(e)); }
+    finally {
+      judgeActionInFlight.current = false; setActiveJudgeAction(null);
+      setImprovingJudgeSentence(false); setImprovingJudgePrompt(false);
     }
   };
- 
-  // Judge action: Improve the last assistant response
-  const improveJudgeSentence = async () => {
-    if (!currentSession || currentSession.mode !== "judge" || improvingJudgeSentence) return;
-    const lastAssistantMsg = [...currentSession.messages].reverse().find((m) => m.role === "assistant");
-    if (!lastAssistantMsg) return;
-    const lastUserMsg = [...currentSession.messages].reverse().find((m) => m.role === "user");
-    const caseContext = lastUserMsg?.content || "";
-
-    setImprovingJudgeSentence(true);
-    try {
-      const { data, error } = await supabase.functions.invoke("training-ai", {
-        body: {
-          action: "improve_judge_sentence",
-          mode: "judge",
-          area: currentSession.area || area,
-          case_text: caseContext,
-          response: lastAssistantMsg.content,
-        },
-      });
-
-      if (error) throw new Error(error.message);
-      if (data?.corrected_response) {
-        setImprovedJudgeSentence(data.corrected_response);
-        setShowImprovedJudgeSentence(true);
-        toast.success("Sentença melhorada gerada!");
-      } else {
-        toast.error("Não foi possível melhorar a sentença");
-      }
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      toast.error(`Erro ao melhorar: ${msg}`);
-    } finally {
-      setImprovingJudgeSentence(false);
-    }
-  };
-
-  // Judge action: Improve prompt for judge
-  const improveJudgePrompt = async () => {
-    if (!currentSession || currentSession.mode !== "judge" || improvingJudgePrompt) return;
-
-    setImprovingJudgePrompt(true);
-    try {
-      // Get current judge prompt for this area
-      const queryArea = currentSession.area || area || "civel";
-      const { data: promptData, error: promptError } = await supabase
-        .from("agent_prompts")
-        .select("prompt")
-        .eq("agent_type", "judge")
-        .eq("area", queryArea)
-        .single();
-
-      const currentPrompt = promptData?.prompt || "Prompt padrão do Juiz Virtual";
-
-      const lastAssistantMsg = [...currentSession.messages].reverse().find((m) => m.role === "assistant");
-      const lastUserMsg = [...currentSession.messages].reverse().find((m) => m.role === "user");
-      const caseContext = lastUserMsg?.content || "";
-
-      const { data, error } = await supabase.functions.invoke("training-ai", {
-        body: {
-          action: "improve_prompt",
-          mode: "judge",
-          area: queryArea,
-          current_prompt: currentPrompt,
-          evaluation_summary: `Sentença gerada para: ${caseContext.slice(0, 500)}`,
-          weaknesses: ["Pode melhorar fundamentação jurídica", "Adicionar mais citações de jurisprudência"],
-          tips: ["Usar artigos de lei específicos", "Estruturar em tópicos claros"],
-        },
-      });
-
-      if (error) throw new Error(error.message);
-      if (data?.improved_prompt) {
-        setImprovedJudgePromptData({
-          improved_prompt: data.improved_prompt,
-          changes: data.changes || [],
-          reasoning: data.reasoning || "",
-        });
-        setShowImprovedJudgePrompt(true);
-        toast.success("Prompt melhorado gerado!");
-      } else {
-        toast.error("Não foi possível gerar o prompt melhorado");
-      }
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      toast.error(`Erro ao gerar prompt: ${msg}`);
-    } finally {
-      setImprovingJudgePrompt(false);
-    }
-  };
+  const autoCorrectJudgeSentence = (index) => runJudgeAction("auto_correct", index);
+  const improveJudgeSentence = (index) => runJudgeAction("improve_judge_sentence", index);
+  const improveJudgePrompt = (index) => runJudgeAction("improve_prompt", index);
 
   const resetSession = () => {
     setCurrentSession(null);
@@ -1324,7 +1341,7 @@ function LegalTraining() {
     setSimulating(true);
     setSimulationData(null);
     try {
-      const { data, error } = await supabase.functions.invoke("training-ai", {
+      const { data, error } = await invokeTrainingAI("training-ai", {
         body: {
           action: "simulate_whatsapp",
           mode,
@@ -1492,7 +1509,7 @@ function LegalTraining() {
           if (scenData?.error) throw new Error(scenData.error);
           const scenario = scenData?.strategy?.scenario || "";
           // 2. Gerar resposta da secretária
-          const { data: respData } = await supabase.functions.invoke("training-ai", {
+          const { data: respData } = await invokeTrainingAI("training-ai", {
             body: {
               mode: "secretary", area: "general",
               history: [{ role: "assistant", content: `CENÁRIO:\n${scenario}\n\nResponda como secretária jurídica.` }],
@@ -2008,7 +2025,7 @@ function LegalTraining() {
                     size="sm"
                     variant="outline"
                     onClick={autoCorrect}
-                    disabled={correcting}
+                    disabled={correcting || sending}
                     className="flex-1 text-xs h-9"
                   >
                     {correcting ? <Loader2 className="w-4 h-4 mr-1 animate-spin" /> : <Sparkles className="w-4 h-4 mr-1" />}
@@ -2054,7 +2071,7 @@ function LegalTraining() {
                       <div className="mt-2">
                         <div className="text-[10px] font-medium text-green-700 mb-1">Pontos Fortes:</div>
                         {currentSession.evaluation.strengths.map((s, i) => (
-                          <div key={i} className="text-[10px] text-muted-foreground">• {s}</div>
+                          <div key={i} className="text-[10px] text-muted-foreground">• {toText(s)}</div>
                         ))}
                       </div>
                     )}
@@ -2062,7 +2079,7 @@ function LegalTraining() {
                       <div className="mt-2">
                         <div className="text-[10px] font-medium text-red-700 mb-1">Pontos a Melhorar:</div>
                         {currentSession.evaluation.weaknesses.map((w, i) => (
-                          <div key={i} className="text-[10px] text-muted-foreground">• {w}</div>
+                          <div key={i} className="text-[10px] text-muted-foreground">• {toText(w)}</div>
                         ))}
                       </div>
                     )}
@@ -2082,7 +2099,7 @@ function LegalTraining() {
                             <div className="mt-2">
                               <div className="text-[10px] font-medium text-green-700 mb-0.5">Pontos Fortes:</div>
                               {secEval.strengths.map((s, i) => (
-                                <div key={i} className="text-[10px] text-green-600">• {s}</div>
+                                <div key={i} className="text-[10px] text-green-600">• {toText(s)}</div>
                               ))}
                             </div>
                           )}
@@ -2090,7 +2107,7 @@ function LegalTraining() {
                             <div className="mt-2">
                               <div className="text-[10px] font-medium text-red-700 mb-0.5">Pontos a Melhorar:</div>
                               {secEval.weaknesses.map((w, i) => (
-                                <div key={i} className="text-[10px] text-red-600">• {w}</div>
+                                <div key={i} className="text-[10px] text-red-600">• {toText(w)}</div>
                               ))}
                             </div>
                           )}
@@ -2098,7 +2115,7 @@ function LegalTraining() {
                             <div className="mt-2">
                               <div className="text-[10px] font-medium text-purple-700 mb-0.5">Dicas:</div>
                               {secEval.tips.map((t, i) => (
-                                <div key={i} className="text-[10px] text-purple-600">• {t}</div>
+                                <div key={i} className="text-[10px] text-purple-600">• {toText(t)}</div>
                               ))}
                             </div>
                           )}
@@ -2116,7 +2133,7 @@ function LegalTraining() {
                               if (!secEval || secImprovingPrompt) return;
                               setSecImprovingPrompt(true);
                               try {
-                                const { data, error } = await supabase.functions.invoke("training-ai", {
+                                const { data, error } = await invokeTrainingAI("training-ai", {
                                   body: {
                                     action: "improve_prompt",
                                     mode: "secretary",
@@ -2157,7 +2174,7 @@ function LegalTraining() {
                               setSecImprovementData(null);
                               try {
                                 const lastUserMsg = [...currentSession.messages].reverse().find((m) => m.role === "user")?.content || "";
-                                const { data, error } = await supabase.functions.invoke("training-ai", {
+                                const { data, error } = await invokeTrainingAI("training-ai", {
                                   body: {
                                     action: "evaluate_and_correct",
                                     mode: currentSession.mode || "secretary",
@@ -2172,7 +2189,7 @@ function LegalTraining() {
                                 });
                                 if (error) throw error;
                                 if (data?.error) throw new Error(data.error);
-                                setSecCorrectedData(data);
+                                setSecCorrectedData(normalizeCorrection(data));
                                 toast.success("Resposta corrigida com sucesso!");
                               } catch (e) {
                                 toast.error("Erro na correção: " + (e?.message || e));
@@ -2196,7 +2213,7 @@ function LegalTraining() {
                               setSecImprovementData(null);
                               try {
                                 const lastUserMsg = [...currentSession.messages].reverse().find((m) => m.role === "user")?.content || "";
-                                const { data, error } = await supabase.functions.invoke("training-ai", {
+                                const { data, error } = await invokeTrainingAI("training-ai", {
                                   body: {
                                     action: "improve_argument",
                                     mode: currentSession.mode || "secretary",
@@ -2315,7 +2332,7 @@ function LegalTraining() {
                               <div className="mt-1">
                                 <div className="text-[8px] font-medium text-blue-700 mb-0.5">Ganhos Rápidos:</div>
                                 {secImprovementData.quick_wins.map((w, i) => (
-                                  <div key={i} className="text-[8px] text-blue-600">• {w}</div>
+                                  <div key={i} className="text-[8px] text-blue-600">• {toText(w)}</div>
                                 ))}
                               </div>
                             )}
@@ -2552,12 +2569,12 @@ function LegalTraining() {
                             <div className="whitespace-pre-wrap break-words text-xs leading-relaxed">{m.content}</div>
                             {/* Judge action buttons for assistant messages */}
                             {m.role === "assistant" && currentSession?.mode === "judge" && (
-                              <div className="flex items-center gap-2 mt-2 pt-2 border-t border-border/50">
+                              <div className="flex flex-wrap items-center gap-2 mt-2 pt-2 border-t border-border/50">
                                 <Button
                                   variant="ghost"
                                   size="sm"
-                                  onClick={autoCorrectJudgeSentence}
-                                  disabled={improvingJudgeSentence || sending}
+                                  onClick={() => autoCorrectJudgeSentence(i)}
+                                  disabled={improvingJudgeSentence || improvingJudgePrompt || sending || !m.content?.trim()}
                                   className="h-7 text-xs gap-1"
                                   title="Corrigir sentença automaticamente (IA)"
                                 >
@@ -2567,24 +2584,24 @@ function LegalTraining() {
                                 <Button
                                   variant="ghost"
                                   size="sm"
-                                  onClick={improveJudgeSentence}
-                                  disabled={improvingJudgeSentence || sending}
+                                  onClick={() => improveJudgeSentence(i)}
+                                  disabled={improvingJudgeSentence || improvingJudgePrompt || sending || !m.content?.trim()}
                                   className="h-7 text-xs gap-1"
                                   title="Melhorar sentença com IA"
                                 >
                                   <Sparkles className="h-3.5 w-3.5" />
-                                  <span className="hidden sm:inline">Melhorar Sentença</span>
+                                  <span className="hidden sm:inline">{activeJudgeAction?.index === i && activeJudgeAction.action === "improve_judge_sentence" ? "Melhorando…" : "Melhorar Sentença"}</span>
                                 </Button>
                                 <Button
                                   variant="ghost"
                                   size="sm"
-                                  onClick={improveJudgePrompt}
-                                  disabled={improvingJudgePrompt || sending}
+                                  onClick={() => improveJudgePrompt(i)}
+                                  disabled={improvingJudgeSentence || improvingJudgePrompt || sending || !m.content?.trim()}
                                   className="h-7 text-xs gap-1"
                                   title="Gerar prompt melhorado para o Juiz"
                                 >
                                   <Edit3 className="h-3.5 w-3.5" />
-                                  <span className="hidden sm:inline">Otimizar Prompt</span>
+                                  <span className="hidden sm:inline">{activeJudgeAction?.index === i && activeJudgeAction.action === "improve_prompt" ? "Gerando…" : "Otimizar Prompt"}</span>
                                 </Button>
                                 <Button
                                   variant="ghost"
@@ -2948,12 +2965,12 @@ function LegalTraining() {
                               <div className="whitespace-pre-wrap break-words text-xs leading-relaxed">{m.content}</div>
                               {/* Judge action buttons for assistant messages - mobile */}
                               {m.role === "assistant" && currentSession?.mode === "judge" && (
-                                <div className="flex items-center gap-1.5 mt-2 pt-2 border-t border-border/50">
+                                <div className="flex flex-wrap items-center gap-1.5 mt-2 pt-2 border-t border-border/50">
                                   <Button
                                     variant="ghost"
                                     size="sm"
-                                    onClick={autoCorrectJudgeSentence}
-                                    disabled={improvingJudgeSentence || sending}
+                                    onClick={() => autoCorrectJudgeSentence(i)}
+                                    disabled={improvingJudgeSentence || improvingJudgePrompt || sending || !m.content?.trim()}
                                     className="h-7 text-[10px] gap-1"
                                     title="Corrigir sentença automaticamente (IA)"
                                   >
@@ -2963,24 +2980,24 @@ function LegalTraining() {
                                   <Button
                                     variant="ghost"
                                     size="sm"
-                                    onClick={improveJudgeSentence}
-                                    disabled={improvingJudgeSentence || sending}
+                                    onClick={() => improveJudgeSentence(i)}
+                                    disabled={improvingJudgeSentence || improvingJudgePrompt || sending || !m.content?.trim()}
                                     className="h-7 text-[10px] gap-1"
                                     title="Melhorar sentença com IA"
                                   >
                                     <Sparkles className="h-3 w-3" />
-                                    <span>Melhorar Sentença</span>
+                                    <span>{activeJudgeAction?.index === i && activeJudgeAction.action === "improve_judge_sentence" ? "Melhorando…" : "Melhorar Sentença"}</span>
                                   </Button>
                                   <Button
                                     variant="ghost"
                                     size="sm"
-                                    onClick={improveJudgePrompt}
-                                    disabled={improvingJudgePrompt || sending}
+                                    onClick={() => improveJudgePrompt(i)}
+                                    disabled={improvingJudgeSentence || improvingJudgePrompt || sending || !m.content?.trim()}
                                     className="h-7 text-[10px] gap-1"
                                     title="Gerar prompt melhorado para o Juiz"
                                   >
                                     <Edit3 className="h-3 w-3" />
-                                    <span>Otimizar Prompt</span>
+                                    <span>{activeJudgeAction?.index === i && activeJudgeAction.action === "improve_prompt" ? "Gerando…" : "Otimizar Prompt"}</span>
                                   </Button>
                                   <Button
                                     variant="ghost"
@@ -3011,7 +3028,7 @@ function LegalTraining() {
                       </div>
                       {currentSession.evaluation?.criteria && <CriteriaList criteria={currentSession.evaluation.criteria} />}
                       <div className="mt-2 flex gap-2">
-                        <Button size="sm" variant="outline" onClick={autoCorrect} disabled={correcting} className="flex-1 text-[10px] h-7">
+                        <Button size="sm" variant="outline" onClick={autoCorrect} disabled={correcting || sending} className="flex-1 text-[10px] h-7">
                           {correcting ? <Loader2 className="w-3 h-3 mr-1 animate-spin" /> : <Sparkles className="w-3 h-3 mr-1" />}
                           Corrigir Resposta
                         </Button>
@@ -3925,6 +3942,11 @@ class LegalTrainingErrorBoundary extends Component {
           <p className="text-sm text-muted-foreground mb-4">
             Ocorreu um erro ao renderizar o treinamento. Tente recarregar a página.
           </p>
+          {this.state.error?.message && (
+            <p className="text-[11px] text-muted-foreground mb-4 break-words">
+              Detalhe técnico: {String(this.state.error.message).slice(0, 300)}
+            </p>
+          )}
           <Button onClick={() => { this.setState({ hasError: false, error: null }); window.location.reload(); }}>
             Recarregar Página
           </Button>

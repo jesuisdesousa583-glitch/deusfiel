@@ -1,4 +1,4 @@
-import { useRef, useState, useCallback } from "react";
+import { useRef, useState, useEffect } from "react";
 import ReactMarkdown from "react-markdown";
 import {
   Gavel,
@@ -40,6 +40,8 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/kenia/components/ui/
 import AutoImprovePanel from "@/kenia/components/AutoImprovePanel";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
+import { requestJudgeReply } from "../lib/judge-response";
+import { requestJudgeAction, type JudgeAction } from "../lib/judge-actions";
 
 const FN_URL = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/judge-ai`;
 const ANON = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
@@ -132,7 +134,7 @@ function groupBy<T>(arr: T[], key: (item: T) => string): { label: string; items:
   for (const item of arr) {
     const k = key(item);
     if (!map.has(k)) map.set(k, []);
-    map.get(k)!.push(item);
+    map.get(k)?.push(item);
   }
   return Array.from(map.entries()).map(([label, items]) => ({ label, items }));
 }
@@ -224,7 +226,7 @@ export default function JuizVirtual() {
 
   const send = async () => {
     const text = input.trim();
-    if ((!text && attachments.length === 0) || loading) return;
+    if ((!text && attachments.length === 0) || loading || actionInFlight.current) return;
     const userMsg: Msg = { role: "user", content: text, attachments: attachments.length ? attachments : undefined };
     const next: Msg[] = [...messages, userMsg, { role: "assistant", content: "" }];
     setMessages(next);
@@ -239,63 +241,30 @@ export default function JuizVirtual() {
 
     try {
       const outgoing = buildOutgoingMessages(next.slice(0, -1));
-      const res = await fetch(FN_URL, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${ANON}`,
-          apikey: ANON,
-        },
-        body: JSON.stringify({ messages: outgoing, model, area }),
-      });
-
-      const contentType = res.headers.get("content-type") || "";
-      if (!res.ok || !res.body) {
-        const body = await res.text().catch(() => "");
-        throw new Error(`Juiz Virtual falhou (${res.status}): ${body || "sem detalhes"}`);
-      }
-      if (contentType.includes("application/json")) {
-        const j = await res.json().catch(() => ({}));
-        throw new Error(j?.error || "Falha ao consultar o Juiz Virtual.");
-      }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        const lines = buf.split("\n");
-        buf = lines.pop() || "";
-        for (const line of lines) {
-          const l = line.trim();
-          if (!l.startsWith("data:")) continue;
-          const payload = l.slice(5).trim();
-          if (!payload || payload === "[DONE]") continue;
-          try {
-            const json = JSON.parse(payload);
-            const delta = json?.choices?.[0]?.delta?.content;
-            if (delta) {
-              streamingContentRef.current += delta;
-              const now = Date.now();
-              // Batch updates to avoid excessive re-renders
-              if (now - lastUpdate >= UPDATE_INTERVAL_MS) {
-                lastUpdate = now;
-                setMessages((prev) => {
-                  const copy = [...prev];
-                  copy[copy.length - 1] = { role: "assistant", content: streamingContentRef.current };
-                  return copy;
-                });
-                queueMicrotask(() => scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight }));
-              }
-            }
-          } catch {
-            /* ignore parse errors */
-          }
+      const { data } = await supabase.auth.getSession();
+      const appendDelta = (delta: string) => {
+        streamingContentRef.current += delta;
+        const now = Date.now();
+        if (now - lastUpdate >= UPDATE_INTERVAL_MS) {
+          lastUpdate = now;
+          setMessages((prev) => {
+            const copy = [...prev];
+            copy[copy.length - 1] = { role: "assistant", content: streamingContentRef.current };
+            return copy;
+          });
+          queueMicrotask(() => scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight }));
         }
-      }
+      };
+      await requestJudgeReply({
+        baseUrl: import.meta.env.VITE_SUPABASE_URL,
+        authorization: `Bearer ${data.session?.access_token || ANON}`,
+        apiKey: ANON, messages: outgoing, model, area, onDelta: appendDelta,
+        onReset: () => {
+          streamingContentRef.current = "";
+          lastUpdate = 0;
+          setMessages((prev) => { const copy = [...prev]; copy[copy.length - 1] = { role: "assistant", content: "" }; return copy; });
+        },
+      });
       // Final update with complete content
       setMessages((prev) => {
         const copy = [...prev];
@@ -305,149 +274,50 @@ export default function JuizVirtual() {
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       toast.error(msg);
-      setMessages((prev) => prev.slice(0, -1));
+      setMessages((prev) => {
+        if (!streamingContentRef.current.trim()) return prev.slice(0, -1);
+        const copy = [...prev];
+        copy[copy.length - 1] = { role: "assistant", content: `${streamingContentRef.current}\n\n> Resposta interrompida: ${msg}` };
+        return copy;
+      });
     } finally {
       setLoading(false);
     }
   };
 
-  // Generate an improved prompt for the judge - fetch current prompt and improve it
-  const generatePrompt = async () => {
-    if (improvingPrompt) return;
+  const actionInFlight = useRef(false);
+  const actionResultRef = useRef<HTMLDivElement>(null);
+  const [activeAction, setActiveAction] = useState<{ index: number; action: JudgeAction } | null>(null);
+  useEffect(() => {
+    if (showImprovedSentence || showImprovedPrompt) actionResultRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [showImprovedSentence, showImprovedPrompt, improvedSentence, improvedPromptData]);
 
-    setImprovingPrompt(true);
+  const runJudgeAction = async (action: JudgeAction, index: number) => {
+    if (loading || actionInFlight.current) return;
+    actionInFlight.current = true;
+    setActiveAction({ index, action });
+    const prompt = action === "improve_prompt";
+    if (prompt) { setImprovingPrompt(true); setShowImprovedPrompt(false); }
+    else { setImprovingSentence(true); setShowImprovedSentence(false); }
     try {
-      // First, get the current judge prompt for this area
-      const queryArea = area || "civel"; // Default to civel if no area selected
-      const { data: promptData, error: promptError } = await supabase
-        .from("agent_prompts")
-        .select("prompt")
-        .eq("agent_type", "judge")
-        .eq("area", queryArea)
-        .single();
-
-      const currentPrompt = promptData?.prompt || "Prompt padrão do Juiz Virtual";
-
-      // Call improve_prompt with the current prompt and basic evaluation context
-      const lastAssistantMsg = [...messages].reverse().find((m) => m.role === "assistant");
-      const lastUserMsg = [...messages].reverse().find((m) => m.role === "user");
-      const caseContext = lastUserMsg?.content || "";
-
-      const { data, error } = await supabase.functions.invoke("training-ai", {
-        body: {
-          action: "improve_prompt",
-          mode: "judge",
-          area: queryArea,
-          current_prompt: currentPrompt,
-          evaluation_summary: `Sentença gerada para: ${caseContext.slice(0, 500)}`,
-          weaknesses: ["Pode melhorar fundamentação jurídica", "Adicionar mais citações de jurisprudência"],
-          tips: ["Usar artigos de lei específicos", "Estruturar em tópicos claros"],
-        },
+      const { data } = await supabase.auth.getSession();
+      const result = await requestJudgeAction({
+        baseUrl: import.meta.env.VITE_SUPABASE_URL, apiKey: ANON,
+        authorization: `Bearer ${data.session?.access_token || ANON}`,
+        model, area, action, messages, index,
       });
-
-      if (error) throw new Error(error.message);
-      if (data?.improved_prompt) {
-        setImprovedPromptData({
-          improved_prompt: data.improved_prompt,
-          changes: data.changes || [],
-          reasoning: data.reasoning || "",
-        });
-        setShowImprovedPrompt(true);
-        toast.success("Prompt melhorado gerado!");
-      } else {
-        toast.error("Não foi possível gerar o prompt melhorado");
-      }
+      if (prompt) { setImprovedPromptData(result); setShowImprovedPrompt(true); }
+      else { setImprovedSentence(result.corrected_response); setShowImprovedSentence(true); }
+      toast.success(prompt ? "Prompt melhorado gerado!" : "Sentença melhorada gerada!");
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      toast.error(`Erro ao gerar prompt: ${msg}`);
+      toast.error(e instanceof Error ? e.message : String(e));
     } finally {
-      setImprovingPrompt(false);
+      actionInFlight.current = false; setActiveAction(null);
+      setImprovingPrompt(false); setImprovingSentence(false);
     }
   };
-
-  // Auto-correct the last assistant response using training-ai auto_correct
-  const autoCorrectSentence = async () => {
-    const lastAssistantMsg = [...messages].reverse().find((m) => m.role === "assistant");
-    if (!lastAssistantMsg || loading) return;
-
-    const lastUserMsg = [...messages].reverse().find((m) => m.role === "user");
-    const caseContext = lastUserMsg?.content || "";
-
-    setImprovingSentence(true);
-    try {
-      const { data, error } = await supabase.functions.invoke("training-ai", {
-        body: {
-          action: "auto_correct",
-          mode: "judge",
-          area: area || "civel",
-          case_text: caseContext,
-          response: lastAssistantMsg.content,
-        },
-      });
-
-      if (error) throw new Error(error.message);
-      if (data?.corrected_response) {
-        // Replace the last assistant message with corrected version
-        setMessages((prev) => {
-          const copy = [...prev];
-          const lastIdx = copy.findLastIndex((m) => m.role === "assistant");
-          if (lastIdx >= 0) {
-            copy[lastIdx] = { ...copy[lastIdx], content: data.corrected_response };
-          }
-          return copy;
-        });
-        toast.success("Sentença corrigida automaticamente!");
-      } else {
-        toast.error("Não foi possível corrigir automaticamente");
-      }
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      toast.error(`Erro ao corrigir: ${msg}`);
-    } finally {
-      setImprovingSentence(false);
-    }
-  };
-
-  // Improve the last assistant response using improve_judge_sentence action
-  const improveSentence = async () => {
-    const lastAssistantMsg = [...messages].reverse().find((m) => m.role === "assistant");
-    if (!lastAssistantMsg || improvingSentence) return;
-
-    const lastUserMsg = [...messages].reverse().find((m) => m.role === "user");
-    const caseContext = lastUserMsg?.content || "";
-
-    setImprovingSentence(true);
-    try {
-      const { data, error } = await supabase.functions.invoke("training-ai", {
-        body: {
-          action: "improve_judge_sentence",
-          mode: "judge",
-          area: area || "civel",
-          case_text: caseContext,
-          response: lastAssistantMsg.content,
-        },
-      });
-
-      if (error) throw new Error(error.message);
-      if (data?.corrected_response) {
-        setImprovedSentence(data.corrected_response);
-        setShowImprovedSentence(true);
-        toast.success("Sentença melhorada gerada!");
-      } else {
-        toast.error("Não foi possível melhorar a sentença");
-      }
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      toast.error(`Erro ao melhorar sentença: ${msg}`);
-    } finally {
-      setImprovingSentence(false);
-    }
-  };
-
-  // Improve prompt (alias for generatePrompt - more descriptive name)
-  const improvePrompt = async () => {
-    await generatePrompt();
-  };
+  const generatePrompt = (index: number) => runJudgeAction("improve_prompt", index);
+  const improveSentence = (index: number) => runJudgeAction("improve_judge_sentence", index);
 
   const selectedAgent = AGENTS.find((a) => a.id === model);
   const selectedArea = AREAS.find((a) => a.id === area);
@@ -604,28 +474,28 @@ export default function JuizVirtual() {
                     <ReactMarkdown>{m.content || "…"}</ReactMarkdown>
                   </div>
                   {/* Action buttons for assistant messages */}
-                  <div className="flex items-center gap-2 pt-1 border-t border-border/50">
+                  <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-border/50">
                     <Button
                       variant="ghost"
                       size="sm"
-                      onClick={improveSentence}
-                      disabled={improvingSentence || loading}
+                      onClick={() => improveSentence(i)}
+                      disabled={improvingSentence || improvingPrompt || loading || !m.content.trim()}
                       className="h-7 text-xs gap-1"
                       title="Melhorar esta sentença com IA"
                     >
                       <Sparkles className="h-3.5 w-3.5" />
-                      <span className="hidden sm:inline">Melhorar sentença</span>
+                      <span>{activeAction?.index === i && activeAction.action === "improve_judge_sentence" ? "Melhorando…" : "Melhorar sentença"}</span>
                     </Button>
                     <Button
                       variant="ghost"
                       size="sm"
-                      onClick={generatePrompt}
-                      disabled={improvingPrompt || loading}
+                      onClick={() => generatePrompt(i)}
+                      disabled={improvingSentence || improvingPrompt || loading || !m.content.trim()}
                       className="h-7 text-xs gap-1"
                       title="Gerar prompt melhorado para o Juiz"
                     >
                       <Edit3 className="h-3.5 w-3.5" />
-                      <span className="hidden sm:inline">Gerar prompt</span>
+                      <span>{activeAction?.index === i && activeAction.action === "improve_prompt" ? "Gerando…" : "Gerar prompt"}</span>
                     </Button>
                     <Button
                       variant="ghost"
@@ -663,7 +533,7 @@ export default function JuizVirtual() {
 
       {/* Improved Sentence Modal */}
       {showImprovedSentence && improvedSentence && (
-        <Card className="border-primary/50 shadow-lg">
+        <Card ref={actionResultRef} role="status" className="border-primary/50 shadow-lg">
           <div className="p-4 space-y-3">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-sm font-semibold text-primary">
@@ -704,7 +574,7 @@ export default function JuizVirtual() {
 
       {/* Improved Prompt Modal */}
       {showImprovedPrompt && improvedPromptData && (
-        <Card className="border-amber-200 shadow-lg">
+        <Card ref={actionResultRef} role="status" className="border-amber-200 shadow-lg">
           <div className="p-4 space-y-3">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-sm font-semibold text-amber-700">
@@ -810,7 +680,7 @@ export default function JuizVirtual() {
           className="min-h-[60px] sm:min-h-[90px]"
           disabled={loading}
         />
-        <Button onClick={send} disabled={loading || (!input.trim() && attachments.length === 0)} className="h-[90px] px-5 shrink-0">
+        <Button aria-label="Enviar caso" onClick={send} disabled={loading || (!input.trim() && attachments.length === 0)} className="h-[90px] px-5 shrink-0">
           {loading ? <Loader2 className="h-5 w-5 animate-spin" /> : <Send className="h-5 w-5" />}
         </Button>
       </div>
